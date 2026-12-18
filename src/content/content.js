@@ -28,6 +28,10 @@
     let debounceTimer = null;
     let started = false;
     let applyGeneration = 0;
+    // The salt and the current channel's key only change on navigation or a
+    // storage change, so they are not re-read and re-hashed on every pass.
+    let saltCache = null;
+    let keyCache = null;
     let state = {
       focusEnabled: true,
       hideNavigation: true,
@@ -84,7 +88,10 @@
       }
 
       try {
-        let installationSalt = await storage.readChannelKeySalt(api);
+        if (saltCache === null) {
+          saltCache = { value: await storage.readChannelKeySalt(api) };
+        }
+        let installationSalt = saltCache.value;
         if (!installationSalt && !createKeyMaterial) {
           return channelContext.canDeriveOpaqueChannelKey(crypto)
             ? {
@@ -99,12 +106,19 @@
           installationSalt = await storage.ensureChannelKeySalt(() => {
             return channelContext.createInstallationSalt(crypto);
           }, api);
+          saltCache = { value: installationSalt };
         }
-        const key = await channelContext.deriveOpaqueChannelKey(
-          pathname,
-          installationSalt,
-          crypto
-        );
+        let key;
+        if (keyCache && keyCache.pathname === pathname && keyCache.salt === installationSalt) {
+          key = keyCache.key;
+        } else {
+          key = await channelContext.deriveOpaqueChannelKey(
+            pathname,
+            installationSalt,
+            crypto
+          );
+          keyCache = { pathname, salt: installationSalt, key };
+        }
 
         if (!key) {
           return defaultChannelState("unsupported-route");
@@ -194,10 +208,32 @@
       }, delay);
     }
 
+    // New messages, typing indicators and presence updates in already-hidden
+    // panels cannot change which parts of Discord need hiding, so they do not
+    // trigger a fresh scan of the page.
+    const quietAreas = [
+      `[${detector.ATTR_HIDDEN || "data-discord-focus-hidden"}]`,
+      '[data-list-id^="chat-messages"]',
+      '[role="log"][aria-live]',
+      '[class^="typing_"]',
+      '[class*=" typing_"]'
+    ].join(", ");
+
+    function mayChangeLayout(records) {
+      if (!Array.isArray(records)) {
+        return true;
+      }
+      return records.some(({ target }) => {
+        return !target || typeof target.closest !== "function" || target.closest(quietAreas) === null;
+      });
+    }
+
     function observeDocument() {
       const mount = documentRef.querySelector("#app-mount") || documentRef.body;
-      observer = new windowRef.MutationObserver(() => {
-        scheduleApply();
+      observer = new windowRef.MutationObserver((records) => {
+        if (mayChangeLayout(records)) {
+          scheduleApply();
+        }
       });
       observer.observe(mount, {
         childList: true,
@@ -252,6 +288,10 @@
       api.storage.onChanged.addListener((changes, areaName) => {
         const nextSettings = storage.settingsFromChange(changes, areaName);
         const saltChanged = storage.channelKeySaltChanged(changes, areaName);
+        if (saltChanged) {
+          saltCache = null;
+          keyCache = null;
+        }
         if (!nextSettings && !saltChanged) {
           return;
         }

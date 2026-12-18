@@ -38,8 +38,9 @@
     return [...new Set(items.filter((item) => item && item.nodeType === 1))];
   }
 
+  // One pass over the page per selector group, rather than one per selector.
   function queryAll(documentRef, selectors) {
-    return selectors.flatMap((selector) => [...documentRef.querySelectorAll(selector)]);
+    return [...documentRef.querySelectorAll(selectors.join(", "))];
   }
 
   function classList(element) {
@@ -61,8 +62,22 @@
     return prefixes.every((prefix) => hasClassPrefix(element, prefix));
   }
 
-  function findByClassPrefix(documentRef, prefixes) {
-    return [...documentRef.querySelectorAll("[class]")].filter((element) => {
+  // Let the browser's selector engine narrow the search before the exact
+  // class-name check, instead of splitting every class attribute on the page.
+  const prefixSelectors = new Map();
+
+  function prefixSelector(prefixes) {
+    const key = prefixes.join(" ");
+    let selector = prefixSelectors.get(key);
+    if (selector === undefined) {
+      selector = prefixes.map((prefix) => `[class*="${prefix}"]`).join(", ");
+      prefixSelectors.set(key, selector);
+    }
+    return selector;
+  }
+
+  function findByClassPrefix(scope, prefixes) {
+    return [...scope.querySelectorAll(prefixSelector(prefixes))].filter((element) => {
       return hasAnyClassPrefix(element, prefixes);
     });
   }
@@ -192,9 +207,7 @@
   }
 
   function hasDescendantWithClassPrefix(element, prefixes) {
-    return [...element.querySelectorAll("[class]")].some((descendant) => {
-      return hasAnyClassPrefix(descendant, prefixes);
-    });
+    return findByClassPrefix(element, prefixes).length > 0;
   }
 
   function findRootTitleBars(roots) {
@@ -203,9 +216,8 @@
         return [];
       }
 
-      return [...rootNode.querySelectorAll("[class]")].filter((element) => {
-        return hasAnyClassPrefix(element, ["title_"])
-          && hasAnyClassPrefix(element, ["container_"])
+      return findByClassPrefix(rootNode, ["title_"]).filter((element) => {
+        return hasAnyClassPrefix(element, ["container_"])
           && hasDescendantWithClassPrefix(element, ["children_", "toolbar_", "upperContainer_"]);
       });
     }));
@@ -217,7 +229,7 @@
         return [];
       }
 
-      return [...rootNode.querySelectorAll("[class]")].filter((element) => {
+      return findByClassPrefix(rootNode, ["newMessagesBar_"]).filter((element) => {
         return hasAllClassPrefixes(element, ["newMessagesBar_", "barBase_"]);
       });
     }));
@@ -370,25 +382,36 @@
     });
   }
 
-  function applyFocus(documentRef, options = {}) {
-    clearFocusMarkers(documentRef);
+  // Write only the markers that changed. Clearing and re-adding every marker
+  // (and the page-wide active flag) made Firefox restyle all of Discord on
+  // each pass, even when nothing had moved.
+  function syncMarker(documentRef, name, wanted) {
+    documentRef.querySelectorAll(`[${name}]`).forEach((node) => {
+      if (!wanted.has(node)) {
+        node.removeAttribute(name);
+      }
+    });
+    wanted.forEach((value, node) => {
+      if (node.getAttribute(name) !== value) {
+        node.setAttribute(name, value);
+      }
+    });
+  }
 
+  function markerMap(nodes, value) {
+    return new Map(nodes.map((node) => [node, value]));
+  }
+
+  function applyFocus(documentRef, options = {}) {
     const result = detectLayout(documentRef);
     if (!result.supported) {
+      clearFocusMarkers(documentRef);
       return result;
     }
 
-    result.protectedNodes.forEach((node) => {
-      node.setAttribute(ATTR_PROTECTED, "true");
-    });
-
-    result.rootNodes.forEach((node) => {
-      node.setAttribute(ATTR_ROOT, "conversation");
-    });
-
-    result.layoutNodes.forEach((node) => {
-      node.setAttribute(ATTR_LAYOUT, "title-bar-grid");
-    });
+    syncMarker(documentRef, ATTR_PROTECTED, markerMap(result.protectedNodes, "true"));
+    syncMarker(documentRef, ATTR_ROOT, markerMap(result.rootNodes, "conversation"));
+    syncMarker(documentRef, ATTR_LAYOUT, markerMap(result.layoutNodes, "title-bar-grid"));
 
     const hiddenEntries = result.hiddenNodes.map((node, index) => {
       return [node, result.hiddenReasons[index]];
@@ -396,11 +419,13 @@
     const hiddenNodes = hiddenEntries.map(([node]) => node);
     const hiddenReasons = hiddenEntries.map(([, reason]) => reason);
 
-    hiddenEntries.forEach(([node, reason]) => {
-      node.setAttribute(ATTR_HIDDEN, markerValue(reason));
-    });
+    syncMarker(documentRef, ATTR_HIDDEN, new Map(hiddenEntries.map(([node, reason]) => {
+      return [node, markerValue(reason)];
+    })));
 
-    documentRef.documentElement.setAttribute(ATTR_ACTIVE, "true");
+    if (documentRef.documentElement.getAttribute(ATTR_ACTIVE) !== "true") {
+      documentRef.documentElement.setAttribute(ATTR_ACTIVE, "true");
+    }
     return {
       ...result,
       hiddenNodes,
